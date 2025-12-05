@@ -1,0 +1,142 @@
+# INTENTIONALLY VULNERABLE SAMPLE APP FOR SAST TESTING
+# 本コードは Wiz SAST / Wiz Code などでの検証用に
+# わざと脆弱な実装を含めています。本番利用厳禁。
+
+import os
+import sqlite3
+from flask import Flask, request, make_response, send_file
+
+app = Flask(__name__)
+
+# ① ハードコードされたシークレット（Secret in code / Credential in code）
+DB_PASSWORD = "SuperSecretPassword123!"  # SAST で検出されやすい
+
+DB_PATH = "users.db"
+
+
+def get_db_connection():
+    # ここでは DB_PASSWORD を使っていないが、
+    # SAST 的には「パスワードがコードに埋め込み」が検出対象
+    conn = sqlite3.connect(DB_PATH)
+    return conn
+
+
+@app.route("/init")
+def init_db():
+    """テスト用にユーザテーブルとサンプルユーザを作成"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT,
+            password TEXT
+        )
+        """
+    )
+    # テスト用ユーザ
+    cur.execute("INSERT INTO users (username, password) VALUES ('admin', 'password')")
+    conn.commit()
+    conn.close()
+    return "initialized"
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    """
+    ② SQLインジェクション (SQL Injection)
+       ユーザ入力をそのまま文字列連結して SQL を組み立てている
+    """
+    if request.method == "POST":
+        username = request.form.get("username", "")
+        password = request.form.get("password", "")
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        # ★ 脆弱な SQL 組み立て：プレースホルダ未使用
+        query = f"SELECT * FROM users WHERE username = '{username}' AND password = '{password}'"
+        row = cur.execute(query).fetchone()
+        conn.close()
+
+        if row:
+            resp = make_response("Logged in as " + username)
+
+            # ③ 安全でない Cookie 設定（セキュア属性/HTTPOnlyなし）
+            resp.set_cookie("session", f"{username}:loggedin")
+
+            return resp
+        else:
+            return "Invalid credentials"
+
+    # シンプルなログインフォーム
+    return """
+    <h1>Login</h1>
+    <form method="POST">
+      <label>Username: <input name="username"></label><br>
+      <label>Password: <input name="password" type="password"></label><br>
+      <input type="submit" value="Login">
+    </form>
+    """
+
+
+@app.route("/search")
+def search():
+    """
+    ④ 反射型 XSS (Cross-Site Scripting)
+       ユーザ入力を HTML にそのまま挿入して返却
+    """
+    q = request.args.get("q", "")
+    # ★ エスケープなしで HTML に埋め込み
+    return f"<h1>Search result for: {q}</h1>"
+
+
+@app.route("/ping")
+def ping():
+    """
+    ⑤ コマンドインジェクション (Command Injection)
+       os.system / os.popen にユーザ入力をそのまま渡す
+    """
+    host = request.args.get("host", "127.0.0.1")
+
+    # ★ ユーザ入力をそのままコマンドに連結（非常に危険）
+    cmd = "ping -c 1 " + host
+
+    stream = os.popen(cmd)  # SAST で検出されやすい危険API
+    output = stream.read()
+
+    return f"<pre>{output}</pre>"
+
+
+@app.route("/download")
+def download():
+    """
+    ⑥ パストラバーサル (Path Traversal)
+       任意パスのファイルを読み取れる可能性
+    """
+    filename = request.args.get("file", "app.py")
+
+    # ★ 入力値のバリデーションなしでファイルパスに利用
+    #    例: ?file=../../etc/passwd など
+    return send_file(filename)
+
+
+@app.route("/")
+def index():
+    return """
+    <h1>Vulnerable Sample App for SAST Testing</h1>
+    <ul>
+      <li><a href="/init">/init</a> - Initialize sample DB</li>
+      <li><a href="/login">/login</a> - Login form (SQLi, weak cookie)</li>
+      <li><a href="/search?q=test">/search</a> - Reflected XSS</li>
+      <li><a href="/ping?host=127.0.0.1">/ping</a> - Command injection</li>
+      <li><a href="/download?file=app.py">/download</a> - Path traversal</li>
+    </ul>
+    <p>※ 本アプリは SAST 検証用にわざと脆弱なコードが含まれています。本番利用禁止。</p>
+    """
+
+
+if __name__ == "__main__":
+    # debug=True も本番では NG だが、ここではあえてそのまま
+    app.run(host="0.0.0.0", port=5000, debug=True)
